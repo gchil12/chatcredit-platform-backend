@@ -377,22 +377,32 @@ app.get("/connect", (_req, res) => {
         container.innerHTML = "<p>Not logged in yet. Click <b>Login with Facebook</b> above.</p>";
         return;
       }
-      if (!data.pages.length) {
+      if (!data.pages || !data.pages.length) {
         container.innerHTML = "<p>No manageable Facebook Pages found for this account.</p>";
         return;
       }
-      container.innerHTML =
-        "<h3>2. Select a Page to Connect</h3>" +
-        data.pages
-          .map(function (p) {
-            return (
-              '<div class="card">' +
-              "<div><strong>" + p.name + "</strong><br><small>ID: " + p.id + " • " + (p.isConnected ? "Connected" : "Not connected") + "</small></div>" +
-              '<button class="btn" onclick="connectPage(\'' + p.id + "')\">Connect Page</button>" +
-              "</div>"
-            );
-          })
-          .join("");
+
+      container.innerHTML = "<h3>2. Select a Page to Connect</h3>";
+      data.pages.forEach(function (p) {
+        const card = document.createElement("div");
+        card.className = "card";
+
+        const info = document.createElement("div");
+        info.innerHTML =
+          "<strong>" + p.name + "</strong><br>" +
+          "<small>ID: " + p.id + " • " + (p.isConnected ? "Connected" : "Not connected") + "</small>";
+
+        const btn = document.createElement("button");
+        btn.className = "btn";
+        btn.textContent = p.isConnected ? "Connected" : "Connect Page";
+        btn.addEventListener("click", function () {
+          connectPage(p.id);
+        });
+
+        card.appendChild(info);
+        card.appendChild(btn);
+        container.appendChild(card);
+      });
     }
 
     async function connectPage(pageId) {
