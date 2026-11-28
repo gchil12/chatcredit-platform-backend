@@ -128,6 +128,7 @@ app.get("/auth/facebook/login", (_req, res) => {
 
   res.redirect(authUrl.toString());
 });
+
 // 2. OAuth Callback -> Exchange code -> Long-Lived User Token -> Fetch Managed Pages
 app.get("/auth/facebook/callback", async (req, res) => {
   try {
@@ -187,22 +188,23 @@ app.get("/auth/facebook/callback", async (req, res) => {
       createdAt: Date.now(),
     });
 
-    const isHttps =
-      (APP_BASE_URL || "").startsWith("https://") ||
-      req.headers["x-forwarded-proto"] === "https";
-
     res.cookie("cc_session", sessionId, {
       httpOnly: true,
-      sameSite: isHttps ? "none" : "lax",
-      secure: isHttps,
+      sameSite: "lax",
+      secure: (APP_BASE_URL || "").startsWith("https://"),
       maxAge: 1000 * 60 * 60 * 24,
     });
 
+    // If a frontend URL is configured, redirect there; otherwise return JSON
     if (FRONTEND_URL) {
       return res.redirect(`${FRONTEND_URL}/select-page?connected=1`);
     }
 
-    return res.redirect("/connect");
+    return res.json({
+      message: "Authenticated with Facebook. Fetch /api/facebook/pages to select Pages.",
+      user: { id: me.id, name: me.name },
+      pagesCount: manageablePages.length,
+    });
   } catch (err) {
     console.error("OAuth callback error:", err);
     return res.status(500).json({ error: err.message });
@@ -366,7 +368,10 @@ app.get("/connect", (_req, res) => {
   <script>
     async function loadPages() {
       const container = document.getElementById("pages");
-      const res = await fetch("/api/facebook/pages", { credentials: "include" });
+      const res = await fetch("/api/facebook/pages", {
+        credentials: "include",
+        cache: "no-store"
+      });
       const data = await res.json();
       if (!res.ok) {
         container.innerHTML = "<p>Not logged in yet. Click <b>Login with Facebook</b> above.</p>";
@@ -376,13 +381,20 @@ app.get("/connect", (_req, res) => {
         container.innerHTML = "<p>No manageable Facebook Pages found for this account.</p>";
         return;
       }
-      container.innerHTML = "<h3>2. Select a Page to Connect</h3>" + data.pages.map(p => \`
-        <div class="card">
-          <div><strong>\${p.name}</strong><br><small>ID: \${p.id} • \${p.isConnected ? "Connected" : "Not connected"}</small></div>
-          <button class="btn" onclick="connectPage('\${p.id}')">Connect Page</button>
-        </div>
-      \`).join("");
+      container.innerHTML =
+        "<h3>2. Select a Page to Connect</h3>" +
+        data.pages
+          .map(function (p) {
+            return (
+              '<div class="card">' +
+              "<div><strong>" + p.name + "</strong><br><small>ID: " + p.id + " • " + (p.isConnected ? "Connected" : "Not connected") + "</small></div>" +
+              '<button class="btn" onclick="connectPage(\'' + p.id + "')\">Connect Page</button>" +
+              "</div>"
+            );
+          })
+          .join("");
     }
+
     async function connectPage(pageId) {
       const out = document.getElementById("out");
       out.textContent = "Subscribing webhook...";
@@ -393,8 +405,9 @@ app.get("/connect", (_req, res) => {
         body: JSON.stringify({ pageIds: [pageId] })
       });
       out.textContent = JSON.stringify(await res.json(), null, 2);
-      loadPages();
+      await loadPages();
     }
+
     loadPages();
   </script>
 </body>
