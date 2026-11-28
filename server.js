@@ -31,6 +31,8 @@ const encKey = TOKEN_ENCRYPTION_KEY
 const oauthStates = new Map(); // state -> { createdAt }
 const loginSessions = new Map(); // sessionId -> { fbUserId, fbUserName, longLivedUserToken, pages, createdAt }
 const connectedPages = new Map(); // pageId -> { pageId, pageName, encryptedToken, subscribedFields, connectedAt }
+const recentDebugHits = [];
+const recentMetaHits = [];
 
 const GRAPH_BASE = `https://graph.facebook.com/${META_GRAPH_VERSION}`;
 
@@ -347,8 +349,6 @@ app.get("/webhooks/meta", (req, res) => {
   return res.sendStatus(403);
 });
 
-const recentDebugHits = [];
-
 app.post("/webhooks/debug-log", (req, res) => {
   const hit = {
     receivedAt: new Date().toISOString(),
@@ -372,75 +372,101 @@ app.post("/webhooks/debug-log", (req, res) => {
 app.get("/webhooks/debug-log", (_req, res) => {
   res.set("Cache-Control", "no-store");
   return res.json({ hits: recentDebugHits });
-  });
+});
 
-  // 7. Webhook Event Receiver (POST) — with full inbound visibility logs
-  app.post("/webhooks/meta", (req, res) => {
-    const hasSig = Boolean(req.get("x-hub-signature-256"));
-    const entryIds = Array.isArray(req.body?.entry) ? req.body.entry.map((e) => String(e.id)) : [];
-    console.log(`[Webhook HIT] object=${req.body?.object} hasSig=${hasSig} entries=[${entryIds.join(",")}] connected=[${[...connectedPages.keys()].join(",")}]`);
-    console.log("[META-TEST-99] HIT");
-    const signatureHeader = req.get("x-hub-signature-256") || "";
+app.get("/webhooks/meta/recent", (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  return res.json({ hits: recentMetaHits });
+});
+
+// 7. Webhook Event Receiver (POST) — rewritten for reliable logging & inspection
+app.post("/webhooks/meta", (req, res) => {
+  const signatureHeader = req.get("x-hub-signature-256") || "";
+  const rawBuf = req.rawBody || Buffer.from(JSON.stringify(req.body || {}));
+
+  let signatureValid = false;
+  if (META_APP_SECRET && signatureHeader) {
     const expectedSig =
       "sha256=" +
-      crypto
-        .createHmac("sha256", META_APP_SECRET)
-        .update(req.rawBody || Buffer.from(""))
-        .digest("hex");
-
+      crypto.createHmac("sha256", META_APP_SECRET).update(rawBuf).digest("hex");
     const sigBuf = Buffer.from(signatureHeader);
     const expBuf = Buffer.from(expectedSig);
-    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-      console.warn("[Webhook] Signature mismatch -> 401");
-      return res.sendStatus(401);
+    signatureValid =
+      sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);
+  }
+
+  const hitRecord = {
+    receivedAt: new Date().toISOString(),
+    signatureValid,
+    hasSignature: Boolean(signatureHeader),
+    object: req.body?.object || null,
+    entryIds: Array.isArray(req.body?.entry)
+      ? req.body.entry.map((e) => String(e.id))
+      : [],
+    connectedPageIds: [...connectedPages.keys()],
+    payload: req.body,
+  };
+
+  recentMetaHits.unshift(hitRecord);
+  if (recentMetaHits.length > 25) {
+    recentMetaHits.pop();
+  }
+
+  console.log("[META-WEBHOOK-REWRITE]", JSON.stringify(hitRecord));
+  process.stderr.write(`[META-WEBHOOK-REWRITE-ERR] ${JSON.stringify(hitRecord)}\n`);
+
+  if (!signatureValid) {
+    console.warn("[META-WEBHOOK-REWRITE] Rejected: invalid or missing signature");
+    return res.status(401).json({ ok: false, error: "Invalid signature" });
+  }
+
+  // Acknowledge Meta immediately so retries are avoided
+  res.status(200).send("OK");
+
+  if (req.body?.object !== "page") {
+    console.warn("[META-WEBHOOK-REWRITE] Ignored non-page object:", req.body?.object);
+    return;
+  }
+
+  for (const entry of req.body.entry || []) {
+    const pageId = String(entry.id);
+    const pageRecord = connectedPages.get(pageId);
+    const messagingEvents = entry.messaging || [];
+    const standbyEvents = entry.standby || [];
+
+    if (!messagingEvents.length && standbyEvents.length) {
+      console.log(
+        `[META-EVENT] page=${pageId} connected=${Boolean(pageRecord)} standbyEvents=${standbyEvents.length}`
+      );
+      continue;
     }
 
-    // Acknowledge immediately so Meta never retries on slow downstream calls
-    res.sendStatus(200);
+    for (const event of messagingEvents) {
+      const senderPsid = event.sender?.id || null;
+      const recipientId = event.recipient?.id || null;
+      const eventType = event.message
+        ? event.message.is_echo
+          ? "message_echo"
+          : "message"
+        : event.postback
+          ? "postback"
+          : event.delivery
+            ? "delivery"
+            : event.read
+              ? "read"
+              : "other";
+      const text =
+        event.message?.text ||
+        event.postback?.payload ||
+        event.postback?.title ||
+        null;
 
-    if (req.body?.object !== "page") {
-      console.warn("[Webhook] Ignored non-page object:", req.body?.object);
-      return;
+      console.log(
+        `[META-EVENT] page=${pageId} connected=${Boolean(pageRecord)} type=${eventType} from=${senderPsid} to=${recipientId} text=${JSON.stringify(text)}`
+      );
     }
-
-    for (const entry of req.body.entry || []) {
-      const pageId = String(entry.id);
-      const pageRecord = connectedPages.get(pageId);
-      if (!pageRecord) {
-        console.warn(`[Webhook] Unconnected pageId ${pageId}. Connected keys:`, [...connectedPages.keys()]);
-        continue;
-      }
-
-      const messagingEvents = entry.messaging || [];
-      const standbyEvents = entry.standby || [];
-      if (!messagingEvents.length && standbyEvents.length) {
-        console.log(`[Webhook] Page ${pageId} (${pageRecord.pageName}) received ${standbyEvents.length} standby event(s) (handover protocol)`);
-      }
-
-      for (const event of messagingEvents) {
-        const senderPsid = event.sender?.id;
-        const recipientId = event.recipient?.id;
-        const eventType = event.message
-          ? event.message.is_echo
-            ? "message_echo"
-            : "message"
-          : event.postback
-            ? "postback"
-            : event.delivery
-              ? "delivery"
-              : event.read
-                ? "read"
-                : "other";
-        const text = event.message?.text || event.postback?.payload || event.postback?.title || null;
-
-        console.log(
-          `[Webhook EVENT] page=${pageId} (${pageRecord.pageName}) type=${eventType} from=${senderPsid} to=${recipientId} text=${JSON.stringify(text)}`
-        );
-        // Next step: pass { pageId, senderPsid, text, pageToken: decryptToken(pageRecord.encryptedToken) }
-        // into your dialogue engine / state machine.
-      }
-    }
-  });
+  }
+});
 
 app.get("/", (_req, res) => {
   res.redirect("/connect");
