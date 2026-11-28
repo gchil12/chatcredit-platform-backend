@@ -347,6 +347,33 @@ app.get("/webhooks/meta", (req, res) => {
   return res.sendStatus(403);
 });
 
+const recentDebugHits = [];
+
+app.post("/webhooks/debug-log", (req, res) => {
+  const hit = {
+    receivedAt: new Date().toISOString(),
+    headers: {
+      contentType: req.get("content-type") || null,
+      signature: req.get("x-hub-signature-256") || null,
+      userAgent: req.get("user-agent") || null,
+    },
+    body: req.body,
+  };
+
+  recentDebugHits.unshift(hit);
+  if (recentDebugHits.length > 20) {
+    recentDebugHits.pop();
+  }
+
+  console.log("[DEBUG WEBHOOK HIT]", JSON.stringify(hit));
+  return res.status(200).json({ ok: true, count: recentDebugHits.length, hit });
+});
+
+app.get("/webhooks/debug-log", (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  return res.json({ hits: recentDebugHits });
+});
+
 // 7. Webhook Event Receiver (POST) — with full inbound visibility logs
 app.post("/webhooks/meta", (req, res) => {
   const hasSig = Boolean(req.get("x-hub-signature-256"));
