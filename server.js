@@ -29,7 +29,7 @@ const encKey = TOKEN_ENCRYPTION_KEY
 
 // In-memory stores for MVP testing (swap for Postgres/Supabase in production)
 const oauthStates = new Map(); // state -> { createdAt }
-const loginSessions = new Map(); // sessionId -> { fbUserId, longLivedUserToken, pages, createdAt }
+const loginSessions = new Map(); // sessionId -> { fbUserId, fbUserName, longLivedUserToken, pages, createdAt }
 const connectedPages = new Map(); // pageId -> { pageId, pageName, encryptedToken, subscribedFields, connectedAt }
 
 const GRAPH_BASE = `https://graph.facebook.com/${META_GRAPH_VERSION}`;
@@ -87,6 +87,19 @@ async function graphPost(path, params = {}) {
   const data = await res.json();
   if (!res.ok || data.error) {
     throw new Error(data.error?.message || `Graph POST failed (${res.status})`);
+  }
+  return data;
+}
+
+async function graphDelete(path, params = {}) {
+  const url = new URL(`${GRAPH_BASE}${path}`);
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+  }
+  const res = await fetch(url, { method: "DELETE" });
+  const data = await res.json();
+  if (!res.ok || data.error) {
+    throw new Error(data.error?.message || `Graph DELETE failed (${res.status})`);
   }
   return data;
 }
@@ -188,23 +201,22 @@ app.get("/auth/facebook/callback", async (req, res) => {
       createdAt: Date.now(),
     });
 
+    const isHttps =
+      (APP_BASE_URL || "").startsWith("https://") ||
+      req.headers["x-forwarded-proto"] === "https";
+
     res.cookie("cc_session", sessionId, {
       httpOnly: true,
-      sameSite: "lax",
-      secure: (APP_BASE_URL || "").startsWith("https://"),
+      sameSite: isHttps ? "none" : "lax",
+      secure: isHttps,
       maxAge: 1000 * 60 * 60 * 24,
     });
 
-    // If a frontend URL is configured, redirect there; otherwise return JSON
     if (FRONTEND_URL) {
       return res.redirect(`${FRONTEND_URL}/select-page?connected=1`);
     }
 
-    return res.json({
-      message: "Authenticated with Facebook. Fetch /api/facebook/pages to select Pages.",
-      user: { id: me.id, name: me.name },
-      pagesCount: manageablePages.length,
-    });
+    return res.redirect("/connect");
   } catch (err) {
     console.error("OAuth callback error:", err);
     return res.status(500).json({ error: err.message });
@@ -213,6 +225,7 @@ app.get("/auth/facebook/callback", async (req, res) => {
 
 // 3. List pages the authenticated user can manage
 app.get("/api/facebook/pages", (req, res) => {
+  res.set("Cache-Control", "no-store");
   const session = loginSessions.get(req.cookies?.cc_session);
   if (!session) {
     return res.status(401).json({ error: "Not authenticated. Visit /auth/facebook/login first." });
@@ -231,6 +244,32 @@ app.get("/api/facebook/pages", (req, res) => {
     user: { id: session.fbUserId, name: session.fbUserName },
     pages: safePages,
   });
+});
+
+// Disconnect a page and unsubscribe webhook
+app.post("/api/facebook/pages/disconnect", async (req, res) => {
+  try {
+    const pageId = String((req.body && req.body.pageId) || "").trim();
+    if (!pageId) {
+      return res.status(400).json({ error: "pageId is required" });
+    }
+
+    const connectedEntry = connectedPages.get(pageId);
+    if (connectedEntry && connectedEntry.encryptedToken) {
+      const pageToken = decryptToken(connectedEntry.encryptedToken);
+      await graphDelete(`/${pageId}/subscribed_apps`, {
+        access_token: pageToken,
+        appsecret_proof: appSecretProof(pageToken),
+      });
+    }
+
+    connectedPages.delete(pageId);
+    res.set("Cache-Control", "no-store");
+    return res.json({ ok: true, pageId, disconnected: true });
+  } catch (err) {
+    console.error("Page disconnect error:", err);
+    return res.status(500).json({ error: err.message });
+  }
 });
 
 // 4. Select one or more pages -> Save encrypted token -> Subscribe webhook
@@ -356,6 +395,8 @@ app.get("/connect", (_req, res) => {
   <style>
     body { font-family: system-ui, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; color: #111; }
     .btn { display: inline-block; padding: 10px 16px; background: #1877f2; color: #fff; text-decoration: none; border-radius: 6px; border: 0; cursor: pointer; font-weight: 600; }
+    .btn-danger { background: #c62828; }
+    .actions { display: flex; gap: 8px; }
     .card { border: 1px solid #ddd; border-radius: 8px; padding: 12px 16px; margin: 12px 0; display: flex; justify-content: space-between; align-items: center; }
     pre { background: #f6f8fa; padding: 12px; border-radius: 6px; overflow-x: auto; }
   </style>
@@ -392,15 +433,29 @@ app.get("/connect", (_req, res) => {
           "<strong>" + p.name + "</strong><br>" +
           "<small>ID: " + p.id + " • " + (p.isConnected ? "Connected" : "Not connected") + "</small>";
 
-        const btn = document.createElement("button");
-        btn.className = "btn";
-        btn.textContent = p.isConnected ? "Connected" : "Connect Page";
-        btn.addEventListener("click", function () {
-          connectPage(p.id);
-        });
+        const actions = document.createElement("div");
+        actions.className = "actions";
+
+        if (p.isConnected) {
+          const disconnectBtn = document.createElement("button");
+          disconnectBtn.className = "btn btn-danger";
+          disconnectBtn.textContent = "Disconnect";
+          disconnectBtn.addEventListener("click", function () {
+            disconnectPage(p.id);
+          });
+          actions.appendChild(disconnectBtn);
+        } else {
+          const connectBtn = document.createElement("button");
+          connectBtn.className = "btn";
+          connectBtn.textContent = "Connect Page";
+          connectBtn.addEventListener("click", function () {
+            connectPage(p.id);
+          });
+          actions.appendChild(connectBtn);
+        }
 
         card.appendChild(info);
-        card.appendChild(btn);
+        card.appendChild(actions);
         container.appendChild(card);
       });
     }
@@ -413,6 +468,19 @@ app.get("/connect", (_req, res) => {
         headers: { "Content-Type": "application/json" },
         credentials: "include",
         body: JSON.stringify({ pageIds: [pageId] })
+      });
+      out.textContent = JSON.stringify(await res.json(), null, 2);
+      await loadPages();
+    }
+
+    async function disconnectPage(pageId) {
+      const out = document.getElementById("out");
+      out.textContent = "Disconnecting page...";
+      const res = await fetch("/api/facebook/pages/disconnect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ pageId: pageId })
       });
       out.textContent = JSON.stringify(await res.json(), null, 2);
       await loadPages();
