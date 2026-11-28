@@ -128,7 +128,6 @@ app.get("/auth/facebook/login", (_req, res) => {
 
   res.redirect(authUrl.toString());
 });
-
 // 2. OAuth Callback -> Exchange code -> Long-Lived User Token -> Fetch Managed Pages
 app.get("/auth/facebook/callback", async (req, res) => {
   try {
@@ -188,23 +187,22 @@ app.get("/auth/facebook/callback", async (req, res) => {
       createdAt: Date.now(),
     });
 
+    const isHttps =
+      (APP_BASE_URL || "").startsWith("https://") ||
+      req.headers["x-forwarded-proto"] === "https";
+
     res.cookie("cc_session", sessionId, {
       httpOnly: true,
-      sameSite: "lax",
-      secure: (APP_BASE_URL || "").startsWith("https://"),
+      sameSite: isHttps ? "none" : "lax",
+      secure: isHttps,
       maxAge: 1000 * 60 * 60 * 24,
     });
 
-    // If a frontend URL is configured, redirect there; otherwise return JSON
     if (FRONTEND_URL) {
       return res.redirect(`${FRONTEND_URL}/select-page?connected=1`);
     }
 
-    return res.json({
-      message: "Authenticated with Facebook. Fetch /api/facebook/pages to select Pages.",
-      user: { id: me.id, name: me.name },
-      pagesCount: manageablePages.length,
-    });
+    return res.redirect("/connect");
   } catch (err) {
     console.error("OAuth callback error:", err);
     return res.status(500).json({ error: err.message });
@@ -340,6 +338,67 @@ app.post("/webhooks/meta", (req, res) => {
       // into your dialogue engine / state machine.
     }
   }
+});
+
+app.get("/", (_req, res) => {
+  res.redirect("/connect");
+});
+
+// Built-in Page Selection UI (same-origin, zero CORS/CSP issues)
+app.get("/connect", (_req, res) => {
+  res.type("html").send(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>ChatCredit — Connect Facebook Page</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; color: #111; }
+    .btn { display: inline-block; padding: 10px 16px; background: #1877f2; color: #fff; text-decoration: none; border-radius: 6px; border: 0; cursor: pointer; font-weight: 600; }
+    .card { border: 1px solid #ddd; border-radius: 8px; padding: 12px 16px; margin: 12px 0; display: flex; justify-content: space-between; align-items: center; }
+    pre { background: #f6f8fa; padding: 12px; border-radius: 6px; overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <h2>ChatCredit — Facebook Page Connector</h2>
+  <p><a class="btn" href="/auth/facebook/login">1. Login with Facebook</a></p>
+  <div id="pages">Loading managed pages...</div>
+  <pre id="out"></pre>
+  <script>
+    async function loadPages() {
+      const container = document.getElementById("pages");
+      const res = await fetch("/api/facebook/pages", { credentials: "include" });
+      const data = await res.json();
+      if (!res.ok) {
+        container.innerHTML = "<p>Not logged in yet. Click <b>Login with Facebook</b> above.</p>";
+        return;
+      }
+      if (!data.pages.length) {
+        container.innerHTML = "<p>No manageable Facebook Pages found for this account.</p>";
+        return;
+      }
+      container.innerHTML = "<h3>2. Select a Page to Connect</h3>" + data.pages.map(p => \`
+        <div class="card">
+          <div><strong>\${p.name}</strong><br><small>ID: \${p.id} • \${p.isConnected ? "Connected" : "Not connected"}</small></div>
+          <button class="btn" onclick="connectPage('\${p.id}')">Connect Page</button>
+        </div>
+      \`).join("");
+    }
+    async function connectPage(pageId) {
+      const out = document.getElementById("out");
+      out.textContent = "Subscribing webhook...";
+      const res = await fetch("/api/facebook/pages/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ pageIds: [pageId] })
+      });
+      out.textContent = JSON.stringify(await res.json(), null, 2);
+      loadPages();
+    }
+    loadPages();
+  </script>
+</body>
+</html>`);
 });
 
 app.listen(PORT, () => {
