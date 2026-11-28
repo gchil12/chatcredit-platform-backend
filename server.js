@@ -117,7 +117,6 @@ app.get("/auth/facebook/login", (_req, res) => {
     "pages_show_list",
     "pages_manage_metadata",
     "pages_messaging",
-    "pages_read_engagement",
   ].join(",");
 
   const authUrl = new URL(`https://www.facebook.com/${META_GRAPH_VERSION}/dialog/oauth`);
